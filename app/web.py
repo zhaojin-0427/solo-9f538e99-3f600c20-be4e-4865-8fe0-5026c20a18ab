@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 
 from . import db
@@ -31,6 +32,13 @@ class Context:
     body: object = None
 
 
+# 进程内串行化同一套路由的处理：本应用（Flask 适配层与 wsgiref 冒烟服务）
+# 都复用一条长连接，交错重报/换发在线程内并发进入时，各处理器的“一个入账
+# 事务”不会在语句层面互相穿插。跨进程（gunicorn 多 worker）则由 SQLite
+# 事务、busy_timeout 与条件更新保证线性化。
+_DISPATCH_LOCK = threading.RLock()
+
+
 # ---------------------------------------------------------------- 辅助
 
 def _require_dict(body, name="请求体") -> dict:
@@ -46,9 +54,20 @@ def _station_or_404(conn: sqlite3.Connection, station_id: int):
     return row
 
 
-def _station_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
-    active = db.active_report(conn, row["id"])
-    latest = db.latest_submission(conn, row["id"])
+def _station_summary(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    latest: sqlite3.Row | None = None,
+    active: sqlite3.Row | None = None,
+    latest_draft: sqlite3.Row | None = None,
+) -> dict:
+    if active is None:
+        active = db.active_report(conn, row["id"])
+    if latest is None:
+        latest = db.latest_submission(conn, row["id"])
+    if latest_draft is None:
+        latest_draft = db.latest_draft_report(conn, row["id"])
     return {
         "id": row["id"],
         "code": row["code"],
@@ -57,6 +76,9 @@ def _station_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "predicted_end_utc": row["predicted_end_utc"],
         "latest_submission_id": latest["id"] if latest else None,
         "active_report": db.report_to_dict(active) if active else None,
+        "latest_draft_report": (
+            db.report_to_dict(latest_draft) if latest_draft else None
+        ),
     }
 
 
@@ -73,9 +95,20 @@ def list_stations(ctx: Context):
 
 def station_detail(ctx: Context, station_id: int):
     row = _station_or_404(ctx.conn, station_id)
-    latest = db.latest_submission(ctx.conn, station_id)
+    # 预测窗 / 最近提交 / 当前报告 / 最新草稿 / 历史留痕取同一快照事务，
+    # 杜绝“窗口来自后一次重报、生效报告来自前一次重报”的跨入账点拼装。
+    station_row, latest, active, latest_draft, reports = db.station_snapshot(
+        ctx.conn, station_id
+    )
+    summary = _station_summary(
+        ctx.conn,
+        station_row or row,
+        latest=latest,
+        active=active,
+        latest_draft=latest_draft,
+    )
     return 200, {
-        "station": _station_summary(ctx.conn, row),
+        "station": summary,
         "latest_submission": (
             {
                 "id": latest["id"],
@@ -85,7 +118,13 @@ def station_detail(ctx: Context, station_id: int):
             if latest
             else None
         ),
-        "reports": [db.report_to_dict(r) for r in db.list_reports(ctx.conn, station_id)],
+        "reports": [db.report_to_dict(r) for r in reports],
+        "snapshot": {
+            "submission_id": latest["id"] if latest else None,
+            "recorded_at": latest["created_at"] if latest else None,
+            "consistent": True,
+            "note": "预测窗、最近提交、当前报告与历史状态来自同一入账时点",
+        },
     }
 
 
@@ -121,38 +160,30 @@ def submit(ctx: Context, station_id: int):
     if not isinstance(segments, list):
         raise HttpError(400, "data.segments 必须是数组")
 
-    # 预测窗同步到站点主档
-    db.update_station_window(
-        ctx.conn,
-        station_id,
-        payload.get("predicted_start_utc") or None,
-        payload.get("predicted_end_utc") or None,
-    )
-
+    # 判定是纯计算，先于任何写库：阳性/阴性/待核都只是结论，待核照常入账。
+    # 不允许在判定前单独提交预测窗（旧实现的窗口早提交会在写库失败/交错时
+    # 留下与报告不一致的窗口）。
     judgment = judge_station(payload).to_dict()
 
+    # 预测窗、提交快照、旧报停用、新报在 db.record_correction 内同一事务入账；
+    # 失败时该函数已回滚，这里转成统一 500，已入账资料不受影响。
     try:
-        submission_id = db.insert_submission(ctx.conn, station_id, payload)
-        superseded = db.supersede_active_reports(
-            ctx.conn,
-            station_id,
-            reason="更正对时点/重新上报，旧报停用",
-            new_submission_id=submission_id,
+        recorded = db.record_correction(
+            ctx.conn, station_id, payload, judgment, mode
         )
-        report_state = "active" if mode == "auto" else "draft"
-        report_id = db.insert_report(
-            ctx.conn, station_id, submission_id, judgment, report_state
-        )
-        ctx.conn.commit()
-    except Exception:
-        ctx.conn.rollback()
-        raise
+    except Exception as exc:
+        raise HttpError(
+            500,
+            "更正入账失败：预测窗、提交快照、新报与旧报停用已整体回滚，"
+            f"已有入账资料未改动（{exc}）",
+        ) from exc
 
+    report_id = recorded["report_id"]
     return 201, {
         "report_id": report_id,
-        "submission_id": submission_id,
-        "superseded_count": superseded,
-        "report_state": report_state,
+        "submission_id": recorded["submission_id"],
+        "superseded_count": recorded["superseded_count"],
+        "report_state": recorded["report_state"],
         "judgment": judgment,
         "report": db.report_to_dict(db.get_report(ctx.conn, report_id)),
     }
@@ -186,14 +217,14 @@ def report_detail(ctx: Context, report_id: int):
 
 
 def issue_draft(ctx: Context, report_id: int):
-    row = db.get_report(ctx.conn, report_id)
-    if row is None:
+    try:
+        updated = db.issue_latest_draft(ctx.conn, report_id)
+    except db.DraftIssueConflict as exc:
+        # 非草稿、或不是本站最新提交的草稿、或换发瞬间已被重报停用：
+        # 退回该份并提示汇总员按最新报送重新核对。
+        raise HttpError(409, str(exc)) from exc
+    if updated is None:
         raise HttpError(404, f"报告 {report_id} 不存在")
-    if row["report_state"] != "draft":
-        raise HttpError(
-            409, f"报告当前状态为 {row['report_state']}，只有待人工复核的草稿可换发"
-        )
-    updated = db.activate_draft(ctx.conn, report_id)
     return 200, {"report": db.report_to_dict(updated)}
 
 
@@ -254,7 +285,15 @@ def dispatch(
     if handler is None:
         return 404, {"error": f"无此路由: {method} {path}"}
     ctx = Context(conn=conn, method=method, path=path, query=query or {}, body=body)
-    try:
-        return handler(ctx, **params)
-    except HttpError as exc:
-        return exc.status, {"error": exc.message}
+    with _DISPATCH_LOCK:
+        try:
+            return handler(ctx, **params)
+        except HttpError as exc:
+            # 共享长连接上的失败写语句可能遗留打开的事务/写锁（如重复代号
+            # 触发 IntegrityError）；统一回滚，保证错误请求不污染后续请求
+            # 与其它进程的写入。已自行回滚的事务再 rollback 是空操作。
+            conn.rollback()
+            return exc.status, {"error": exc.message}
+        except Exception as exc:  # 兜底：任何未预期错误都返回 JSON 500
+            conn.rollback()
+            return 500, {"error": f"服务器内部错误: {exc}"}

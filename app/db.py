@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 from .timeutils import format_utc
@@ -66,7 +67,48 @@ def connect(db_path: str | None = None, *, check_same_thread: bool = True) -> sq
     conn = sqlite3.connect(path, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 多 worker / 多连接同时写同一 SQLite 原卷（Docker Compose gunicorn 2
+    # workers）时：WAL 让读不阻塞写、写不阻塞读；busy_timeout 让锁等待
+    # 在 SQLite 层排队而不是立刻 SQLITE_BUSY。
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.DatabaseError:
+        # 某些只读/特殊文件系统不支持 WAL 附属文件时退回默认回滚日志
+        pass
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
+
+
+def _is_lock_error(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and (
+        "locked" in str(exc).lower() or "busy" in str(exc).lower()
+    )
+
+
+def run_write_unit(fn, *, attempts: int = 4):
+    """执行一个“要么全部入账、要么全部回滚”的写事务单元。
+
+    ``fn`` 内部完成全部 DML 并在成功时 commit、失败时 rollback 后重抛。
+    遇到跨进程短暂锁冲突（database is locked/busy）时整体重试——事务已
+    回滚，重跑整个单元是安全的；业务冲突（如 DraftIssueConflict）与其它
+    错误立即上抛。
+    """
+    delay = 0.02
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - 分类后决定重试或上抛
+            if not _is_lock_error(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.3)
+
+
+class DraftIssueConflict(Exception):
+    """人工换发被拒绝：草稿不存在/已非草稿，或不是本站最新提交的待复核草稿。
+
+    路由层把它转换成 409 与面向汇总员的核对提示；拒绝时不做任何写入。
+    """
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -172,6 +214,62 @@ def insert_report(
     return int(cur.lastrowid)
 
 
+def record_correction(
+    conn: sqlite3.Connection,
+    station_id: int,
+    payload: dict,
+    judgment: dict,
+    mode: str,
+) -> dict:
+    """一次更正的**唯一入账事务**。
+
+    预测窗同步、提交快照、旧报（active/draft）停用、新报插入四件事必须同时
+    提交：任一步失败（含写库异常）整体回滚，已入账资料保持原样。调用方须先
+    完成纯计算判定；本函数不做判定。两次重报各自调用本函数，SQLite 按提交
+    顺序串行入账，保留两份记录，以最后提交的一次为准。
+    """
+    if mode not in ("auto", "manual"):
+        raise ValueError(f"未知报送模式: {mode!r}")
+    report_state = "active" if mode == "auto" else "draft"
+
+    def _attempt() -> dict:
+        try:
+            # 首个 DML 隐式开启事务（Python sqlite3 默认隔离模式），以下语句共用
+            # 同一事务，直到末尾一次 commit。
+            conn.execute(
+                "UPDATE stations SET predicted_start_utc = ?, predicted_end_utc = ? "
+                "WHERE id = ?",
+                (
+                    payload.get("predicted_start_utc") or None,
+                    payload.get("predicted_end_utc") or None,
+                    station_id,
+                ),
+            )
+            submission_id = insert_submission(conn, station_id, payload)
+            superseded = supersede_active_reports(
+                conn,
+                station_id,
+                reason="更正对时点/重新上报，旧报停用",
+                new_submission_id=submission_id,
+            )
+            report_id = insert_report(
+                conn, station_id, submission_id, judgment, report_state
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return {
+            "report_id": report_id,
+            "submission_id": submission_id,
+            "superseded_count": superseded,
+            "report_state": report_state,
+        }
+
+    # 跨 worker 短暂写锁冲突时整体重试；任何数据错误仍按失败回滚上抛。
+    return run_write_unit(_attempt)
+
+
 def list_reports(conn: sqlite3.Connection, station_id: int | None = None) -> list[sqlite3.Row]:
     if station_id is None:
         rows = conn.execute(
@@ -198,7 +296,7 @@ def get_report(conn: sqlite3.Connection, report_id: int) -> sqlite3.Row | None:
 
 
 def activate_draft(conn: sqlite3.Connection, report_id: int) -> sqlite3.Row | None:
-    """人工复核通过：把 draft 报告转为 active。"""
+    """人工复核通过：把 draft 报告转为 active（底层原语，不含最新提交校验）。"""
     row = get_report(conn, report_id)
     if row is None or row["report_state"] != "draft":
         return row
@@ -207,6 +305,122 @@ def activate_draft(conn: sqlite3.Connection, report_id: int) -> sqlite3.Row | No
     )
     conn.commit()
     return get_report(conn, report_id)
+
+
+def latest_draft_report(
+    conn: sqlite3.Connection, station_id: int
+) -> sqlite3.Row | None:
+    """本站最新一份待复核草稿（按报告 id 倒序）。正常流程每站至多一份。"""
+    return conn.execute(
+        "SELECT r.*, s.code AS station_code, s.name AS station_name "
+        "FROM reports r JOIN stations s ON s.id = r.station_id "
+        "WHERE r.station_id = ? AND r.report_state = 'draft' "
+        "ORDER BY r.id DESC LIMIT 1",
+        (station_id,),
+    ).fetchone()
+
+
+def issue_latest_draft(
+    conn: sqlite3.Connection, report_id: int
+) -> sqlite3.Row | None:
+    """人工换发的唯一入账路径（带并发与最新提交守卫）。
+
+    规则：
+    - 报告必须存在且当前为 ``draft``，否则 :class:`DraftIssueConflict`；
+    - 草稿所属提交必须是本站**最新提交**，否则拒绝并提示汇总员按最新一次
+      报送重新核对（旧草稿即使被旧接口/竞态读到，也不能再换发生效）；
+    - 状态翻转用条件更新 ``WHERE id=? AND report_state='draft'``，与后续
+      重报的停用操作在 SQLite 写锁下线性化：若重报先入账，本更新命中 0 行，
+      整体回滚并返回冲突，绝不会把已停用草稿复活；
+    - 换发同时兜底停用同站其它残留 active 报告，保证当前报告唯一。
+
+    成功时一次 commit；跨进程锁冲突整体重试；业务冲突与其它错误回滚后上抛。
+    """
+    if get_report(conn, report_id) is None:
+        return None
+
+    def _attempt() -> sqlite3.Row:
+        # 每次重试都重新读取，避免锁等待期间状态已被其它进程推进。
+        row = get_report(conn, report_id)
+        if row is None:
+            raise DraftIssueConflict(f"报告 {report_id} 不存在")
+        station_id = row["station_id"]
+        latest = latest_submission(conn, station_id)
+        latest_id = latest["id"] if latest is not None else None
+        if row["report_state"] != "draft":
+            if row["report_state"] == "superseded":
+                raise DraftIssueConflict(
+                    f"报告 #{report_id} 已随更新的重报作废（来自提交 "
+                    f"#{row['submission_id']}）；本站最新提交为 #{latest_id}，"
+                    "不能换发已停用草稿，请汇总员按最新一次报送重新核对"
+                )
+            raise DraftIssueConflict(
+                f"报告 #{report_id} 当前状态为 {row['report_state']}，"
+                "只有待人工复核的草稿可换发"
+            )
+        if latest is None or row["submission_id"] != latest_id:
+            raise DraftIssueConflict(
+                f"草稿 #{report_id} 来自提交 #{row['submission_id']}，"
+                f"不是本站最新提交 #{latest_id} 的待复核草稿；最新一次报送已另行入账，"
+                "请汇总员按最新报送重新核对后再换发"
+            )
+        try:
+            cur = conn.execute(
+                "UPDATE reports SET report_state = 'active' "
+                "WHERE id = ? AND station_id = ? AND report_state = 'draft'",
+                (report_id, station_id),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise DraftIssueConflict(
+                    f"草稿 #{report_id} 在换发入账时已被更新的重报停用，"
+                    "请按最新一次报送重新核对"
+                )
+            # 兜底：正常流程里创建该草稿的更正事务已停用旧生效报告；
+            # 这里保证交错/历史异常下换发后本站也只有一份生效报告。
+            conn.execute(
+                "UPDATE reports SET report_state = 'superseded', "
+                "supersede_reason = ?, superseded_at = ? "
+                "WHERE station_id = ? AND report_state = 'active' AND id <> ?",
+                (
+                    f"人工换发草稿 #{report_id}（提交 #{row['submission_id']}），"
+                    "原生效报告停用",
+                    _now(),
+                    station_id,
+                    report_id,
+                ),
+            )
+            conn.commit()
+        except DraftIssueConflict:
+            raise
+        except Exception:
+            conn.rollback()
+            raise
+        updated = get_report(conn, report_id)
+        assert updated is not None
+        return updated
+
+    return run_write_unit(_attempt)
+
+
+def station_snapshot(
+    conn: sqlite3.Connection, station_id: int
+) -> tuple[sqlite3.Row | None, sqlite3.Row | None, sqlite3.Row | None,
+           sqlite3.Row | None, list[sqlite3.Row]]:
+    """在同一个只读事务快照内取站点主档、最近提交、当前生效报告、最新草稿
+    与全部报告留痕，保证站点详情的四块内容来自**同一入账时点**。"""
+    conn.execute("BEGIN")
+    try:
+        station = get_station(conn, station_id)
+        latest = latest_submission(conn, station_id)
+        active = active_report(conn, station_id)
+        latest_draft = latest_draft_report(conn, station_id)
+        reports = list_reports(conn, station_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return station, latest, active, latest_draft, reports
 
 
 def active_report(conn: sqlite3.Connection, station_id: int) -> sqlite3.Row | None:

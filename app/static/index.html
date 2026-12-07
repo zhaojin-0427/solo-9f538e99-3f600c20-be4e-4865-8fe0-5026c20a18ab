@@ -114,6 +114,7 @@
         <div><strong id="dCode"></strong> <span id="dName" class="muted"></span></div>
         <span id="dActiveBadge"></span>
       </div>
+      <div id="dSnapshot" class="muted" style="font-size:12px;margin-top:4px"></div>
 
       <div class="grid2" style="margin-top:8px">
         <div><label>预测窗起 UTC</label><input type="text" id="winStart"></div>
@@ -182,22 +183,28 @@ async function loadStations() {
   const data = await api('/api/stations');
   stations = data.stations;
   const list = document.getElementById('stationList');
-  list.innerHTML = stations.map(s => `
+  list.innerHTML = stations.map(s => {
+    const effective = s.active_report || s.latest_draft_report;
+    return `
     <div class="station-item ${s.id===currentStationId?'active':''}" onclick="loadStation(${s.id})">
       <div class="row" style="justify-content:space-between">
         <span class="code">${esc(s.code)}</span>
-        ${s.active_report ? badge(s.active_report.status, s.active_report.report_state)
-                          : '<span class="badge">未报</span>'}
+        ${effective ? badge(effective.status, effective.report_state)
+                    : '<span class="badge">未报</span>'}
       </div>
       <div class="name">${esc(s.name)}</div>
-    </div>`).join('') || '<div class="muted">暂无站点</div>';
+    </div>`;
+  }).join('') || '<div class="muted">暂无站点</div>';
 
   const counts = {positive:0, negative:0, pending:0, none:0};
   stations.forEach(s => {
     const r = s.active_report;
-    if (!r) counts.none++;
-    else if (r.report_state === 'draft') counts.pending++;
-    else counts[r.status] = (counts[r.status]||0) + 1;
+    if (r) {
+      if (r.report_state === 'draft') counts.pending++;
+      else counts[r.status] = (counts[r.status]||0) + 1;
+    } else if (s.latest_draft_report) {
+      counts.pending++;
+    } else counts.none++;
   });
   document.getElementById('summary').innerHTML = `
     <span class="badge positive">阳性 ${counts.positive}</span>
@@ -244,8 +251,13 @@ async function loadStation(id) {
   document.getElementById('detail').style.display = 'block';
   document.getElementById('dCode').textContent = s.code;
   document.getElementById('dName').textContent = s.name;
+  const effective = s.active_report || s.latest_draft_report;
   document.getElementById('dActiveBadge').innerHTML =
-    s.active_report ? badge(s.active_report.status, s.active_report.report_state) : '';
+    effective ? badge(effective.status, effective.report_state) : '';
+  const snap = data.snapshot || {};
+  document.getElementById('dSnapshot').textContent = snap.submission_id
+    ? `入账时点：最近提交 #${snap.submission_id} · ${snap.recorded_at || ''}（预测窗 / 最近提交 / 当前报告 / 历史状态同一事务）`
+    : '尚无入账提交';
   document.getElementById('winStart').value = s.predicted_start_utc || '';
   document.getElementById('winEnd').value = s.predicted_end_utc || '';
   document.getElementById('noDisappear').checked = false;
@@ -260,7 +272,7 @@ async function loadStation(id) {
   } else {
     addSegment();
   }
-  renderStationReports(data.reports);
+  renderStationReports(data.reports, data.latest_submission ? data.latest_submission.id : null);
   loadStations();
 }
 
@@ -386,26 +398,37 @@ async function submitStation() {
       negative: '阴性报告：确认未见消失且全窗录像覆盖',
       pending: '待核：' + (j.reasons[0] || '证据不足'),
     }[j.status];
-    toast(msg + `（旧报作废 ${d.superseded_count} 份）`, j.status !== 'pending');
+    toast(msg + `（旧报作废 ${d.superseded_count} 份；预测窗与本次报送同一事务入账）`, true);
     await loadStation(currentStationId);
   } catch (e) { toast(e.message, false); }
 }
 
-function renderStationReports(reports) {
-  document.getElementById('stationReports').innerHTML = reports.map(r => `
+function renderStationReports(reports, latestSubId) {
+  document.getElementById('stationReports').innerHTML = reports.map(r => {
+    const isLatestDraft = r.report_state === 'draft' && r.submission_id === latestSubId;
+    let action = '';
+    if (r.report_state === 'draft') {
+      if (isLatestDraft) {
+        action = `<button style="margin-top:8px" onclick="issueDraft(${r.id})">人工复核通过，换发为生效报告</button>`;
+      } else {
+        action = `<div class="reason" style="margin-top:8px">该草稿对应提交 #${r.submission_id} 已不是本站最新提交（最新 #${latestSubId ?? '?'}）；换发仅接受最新提交的待复核草稿，请按最新报送重新核对。</div>`;
+      }
+    }
+    return `
     <div class="report">
       <div class="row" style="justify-content:space-between">
         <strong>报告 #${r.id}</strong>${badge(r.status, r.report_state)}
       </div>
       <div class="meta">提交 #${r.submission_id} · 生成于 ${esc(r.created_at)}
-        ${r.superseded_at ? '· 作废于 ' + esc(r.superseded_at) : ''}</div>
+        ${r.superseded_at ? '· 作废于 ' + esc(r.superseded_at) : ''}
+        ${r.submission_id === latestSubId ? '· 属于最近提交' : ''}</div>
       ${r.disappearance_utc ? `<div class="times">消失 ${esc(r.disappearance_utc)}<br>复现 ${esc(r.reappearance_utc)}</div>` : ''}
       ${r.reasons.map(x => `<div class="reason">• ${esc(x)}</div>`).join('')}
       ${r.gaps.map(x => `<div class="gap">• ${esc(x)}</div>`).join('')}
       ${r.supersede_reason ? `<div class="reason">作废原因：${esc(r.supersede_reason)}</div>` : ''}
-      ${r.report_state === 'draft'
-        ? `<button style="margin-top:8px" onclick="issueDraft(${r.id})">人工复核通过，换发为生效报告</button>` : ''}
-    </div>`).join('') || '<div class="muted">本站暂无报告</div>';
+      ${action}
+    </div>`;
+  }).join('') || '<div class="muted">本站暂无报告</div>';
 }
 
 async function issueDraft(id) {
@@ -413,7 +436,10 @@ async function issueDraft(id) {
     await api(`/api/reports/${id}/issue`, {method:'POST'});
     toast('草稿 #' + id + ' 已换发为生效报告');
     await loadStation(currentStationId);
-  } catch (e) { toast(e.message, false); }
+  } catch (e) {
+    toast(e.message, false);
+    await loadStation(currentStationId);
+  }
 }
 
 async function seedDemo() {

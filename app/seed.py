@@ -114,6 +114,10 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> dict:
     if reset:
         conn.executescript(
             "DELETE FROM reports; DELETE FROM submissions; DELETE FROM stations;"
+            # 连 AUTOINCREMENT 计数一起清零，使 --reset / reset 灌回的演示
+            # 数据与全新卷一致（id 从 1 开始）。
+            "DELETE FROM sqlite_sequence WHERE name IN "
+            "('reports', 'submissions', 'stations');"
         )
         conn.commit()
     created, skipped = [], []

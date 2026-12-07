@@ -2,4 +2,6 @@ __pycache__/
 *.pyc
 .venv/
 data/*.db
+data/*.db-wal
+data/*.db-shm
 .pytest_cache/
